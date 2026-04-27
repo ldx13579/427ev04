@@ -1,0 +1,74 @@
+data:
+  dataset: celeba
+  data_dir: ./datasets/celeba
+  lr_data_dir: null
+  lr_mode: simulated
+  image_size: 256
+  scale_factor: 4
+  num_workers: 4
+  pin_memory: true
+  train_split: 0.8
+  val_split: 0.1
+  test_split: 0.1
+
+model:
+  generator:
+    num_res_blocks: 16
+    num_channels: 64
+    num_upsamples: 2
+  discriminator:
+    num_channels: 64
+    num_blocks: 4
+
+training:
+  batch_size: 16
+  num_epochs: 100
+  learning_rate: 1e-4
+  beta1: 0.9
+  beta2: 0.999
+  weight_decay: 1e-4
+  scheduler_type: step
+  scheduler_step_size: 50
+  scheduler_gamma: 0.5
+  scheduler_patience: 10
+  scheduler_factor: 0.5
+  scheduler_mode: min
+  scheduler_threshold: 1e-4
+  scheduler_threshold_mode: rel
+  scheduler_cooldown: 0
+  save_interval: 10
+  val_interval: 1
+  log_interval: 10
+  gradient_clip_val: 1.0
+
+loss:
+  pixel_weight: 1.0
+  content_weight: 1.0
+  adversarial_weight: 1e-3
+  pixel_loss: l1
+  content_loss: vgg19
+  content_layer: relu4_4
+  adversarial_loss: bce
+
+evaluation:
+  metrics:
+    - psnr
+    - ssim
+  save_results: true
+  result_dir: ./results
+  val_save_samples: 8
+  val_save_random: true
+  val_save_per_batch: 2
+
+checkpoint:
+  resume: false
+  resume_path: null
+  save_dir: ./checkpoints
+  best_model_name: best_model.pth
+  latest_model_name: latest_model.pth
+
+logging:
+  log_dir: ./logs
+  use_tensorboard: true
+  use_wandb: false
+  project_name: srgan_face_super_resolution
