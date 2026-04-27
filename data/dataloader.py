@@ -39,6 +39,9 @@ def get_data_loaders(
         image_size=data_config.image_size
     )
     
+    lr_mode = getattr(data_config, 'lr_mode', 'simulated')
+    lr_data_dir = getattr(data_config, 'lr_data_dir', None)
+    
     train_dataset = get_dataset(
         data_dir=data_config.data_dir,
         image_size=data_config.image_size,
@@ -46,7 +49,9 @@ def get_data_loaders(
         transform=train_transform,
         train=True,
         train_split=data_config.train_split,
-        val_split=data_config.val_split
+        val_split=data_config.val_split,
+        lr_mode=lr_mode,
+        lr_data_dir=lr_data_dir
     )
     
     val_dataset = get_dataset(
@@ -56,7 +61,9 @@ def get_data_loaders(
         transform=test_transform,
         train=False,
         train_split=data_config.train_split,
-        val_split=data_config.val_split
+        val_split=data_config.val_split,
+        lr_mode=lr_mode,
+        lr_data_dir=lr_data_dir
     )
     
     train_loader = get_dataloader(
@@ -67,13 +74,15 @@ def get_data_loaders(
         pin_memory=data_config.pin_memory
     )
     
-    val_loader = get_dataloader(
-        val_dataset,
-        batch_size=config.training.batch_size,
-        shuffle=False,
-        num_workers=data_config.num_workers,
-        pin_memory=data_config.pin_memory
-    )
+    val_loader = None
+    if len(val_dataset) > 0:
+        val_loader = get_dataloader(
+            val_dataset,
+            batch_size=config.training.batch_size,
+            shuffle=False,
+            num_workers=data_config.num_workers,
+            pin_memory=data_config.pin_memory
+        )
     
     test_loader = None
     

@@ -72,6 +72,9 @@ class SRGANTester:
             image_size=self.config.data.image_size
         )
         
+        lr_mode = getattr(self.config.data, 'lr_mode', 'simulated')
+        lr_data_dir = getattr(self.config.data, 'lr_data_dir', None)
+        
         self.test_dataset = get_dataset(
             data_dir=self.config.data.data_dir,
             image_size=self.config.data.image_size,
@@ -79,7 +82,9 @@ class SRGANTester:
             transform=test_transform,
             train=False,
             train_split=self.config.data.train_split,
-            val_split=self.config.data.val_split
+            val_split=self.config.data.val_split,
+            lr_mode=lr_mode,
+            lr_data_dir=lr_data_dir
         )
         
         self.test_loader = get_dataloader(
@@ -91,6 +96,7 @@ class SRGANTester:
         )
         
         self.logger.info(f"Test samples: {len(self.test_dataset)}")
+        self.logger.info(f"LR mode: {lr_mode}")
     
     def test(self, save_results: bool = True) -> Dict[str, float]:
         self.generator.eval()

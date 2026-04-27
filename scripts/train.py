@@ -2,6 +2,7 @@ import os
 import sys
 import argparse
 from pathlib import Path
+from typing import Optional, Dict
 
 import torch
 import torch.nn as nn
@@ -15,7 +16,7 @@ from config import get_config, Config
 from data import get_data_loaders
 from models import get_generator, get_discriminator, weights_init, get_optimizer, get_scheduler, save_checkpoint, load_checkpoint
 from losses import get_combined_loss
-from utils import get_logger, MetricTracker, calculate_metrics, save_batch_comparisons
+from utils import get_logger, MetricTracker, calculate_metrics, save_batch_comparisons, save_random_samples
 
 
 class SRGANTrainer:
@@ -221,9 +222,20 @@ class SRGANTrainer:
         self.logger.info(f"Train Epoch {epoch+1} - D Loss: {self.d_loss_tracker}")
     
     def validate(self, epoch: int):
+        if self.val_loader is None or len(self.val_loader) == 0:
+            self.logger.warning(f"Validation Epoch {epoch+1} - No validation dataset available, skipping validation")
+            return None
+        
         self.generator.eval()
         
         self.metric_tracker.reset()
+        
+        eval_config = self.config.evaluation
+        val_save_samples = getattr(eval_config, 'val_save_samples', 8)
+        val_save_random = getattr(eval_config, 'val_save_random', True)
+        val_save_per_batch = getattr(eval_config, 'val_save_per_batch', 2)
+        
+        total_saved = 0
         
         pbar = tqdm(self.val_loader, desc=f"Validate Epoch {epoch+1}")
         
@@ -244,34 +256,78 @@ class SRGANTrainer:
                     'SSIM': f"{self.metric_tracker.metrics['ssim'].avg:.4f}"
                 })
                 
-                if batch_idx == 0 and self.config.evaluation.save_results:
-                    save_batch_comparisons(
-                        lr_imgs, sr_imgs, hr_imgs,
-                        save_dir=self.config.evaluation.result_dir,
-                        prefix=f'epoch_{epoch+1}_val'
-                    )
+                if eval_config.save_results and total_saved < val_save_samples:
+                    remaining = val_save_samples - total_saved
+                    num_to_save = min(val_save_per_batch, remaining, batch_size)
+                    
+                    if num_to_save > 0:
+                        save_random_samples(
+                            lr_imgs, sr_imgs, hr_imgs,
+                            save_dir=os.path.join(eval_config.result_dir, f'epoch_{epoch+1}'),
+                            prefix=f'val_batch{batch_idx}',
+                            num_samples=num_to_save,
+                            random_sample=val_save_random
+                        )
+                        total_saved += num_to_save
         
         avg_metrics = self.metric_tracker.get_averages()
         self.logger.info(f"Validation Epoch {epoch+1} - Metrics: {self.metric_tracker}")
+        self.logger.info(f"Validation Epoch {epoch+1} - Saved {total_saved} sample images")
         
         return avg_metrics
+    
+    def _step_schedulers(self, metrics: Optional[Dict] = None):
+        training_config = self.config.training
+        scheduler_type = getattr(training_config, 'scheduler_type', 'step')
+        
+        if scheduler_type.lower() == 'reduce_on_plateau':
+            if metrics is not None:
+                scheduler_mode = getattr(training_config, 'scheduler_mode', 'min')
+                
+                if scheduler_mode == 'min':
+                    metric_value = min(metrics['psnr'], 100.0) / 100.0
+                else:
+                    metric_value = metrics['psnr']
+                
+                self.g_scheduler.step(metric_value)
+                self.d_scheduler.step(metric_value)
+                
+                self.logger.info(
+                    f"Learning rate schedulers updated (ReduceLROnPlateau) with PSNR: {metrics['psnr']:.4f}"
+                )
+            else:
+                self.logger.warning(
+                    "ReduceLROnPlateau scheduler requires validation metrics, "
+                    "but no validation was performed. Skipping scheduler step."
+                )
+        else:
+            self.g_scheduler.step()
+            self.d_scheduler.step()
+            
+            self.logger.info("Learning rate schedulers updated")
     
     def train(self):
         self.logger.info("Starting training...")
         
+        training_config = self.config.training
+        scheduler_type = getattr(training_config, 'scheduler_type', 'step')
+        
+        self.logger.info(f"Using scheduler type: {scheduler_type}")
+        
         for epoch in range(self.start_epoch, self.config.training.num_epochs):
             self.train_epoch(epoch)
             
-            self.g_scheduler.step()
-            self.d_scheduler.step()
-            
+            metrics = None
             if (epoch + 1) % self.config.training.val_interval == 0:
                 metrics = self.validate(epoch)
                 
-                current_psnr = metrics['psnr']
-                if current_psnr > self.best_psnr:
-                    self.best_psnr = current_psnr
-                    self._save_checkpoint(epoch + 1, is_best=True)
+                if metrics is not None:
+                    current_psnr = metrics['psnr']
+                    if current_psnr > self.best_psnr:
+                        self.best_psnr = current_psnr
+                        self._save_checkpoint(epoch + 1, is_best=True)
+            
+            self._step_schedulers(metrics)
             
             if (epoch + 1) % self.config.training.save_interval == 0:
                 self._save_checkpoint(epoch + 1, is_best=False)

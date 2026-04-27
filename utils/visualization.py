@@ -123,3 +123,48 @@ def save_batch_comparisons(
         saved_paths.append(str(save_path))
     
     return saved_paths
+
+
+def save_random_samples(
+    lr_images: torch.Tensor,
+    sr_images: torch.Tensor,
+    hr_images: torch.Tensor,
+    save_dir: str,
+    prefix: str = 'comparison',
+    num_samples: int = 2,
+    random_sample: bool = True,
+    start_idx: int = 0,
+    denormalize_flag: bool = True,
+    mean: Tuple[float, float, float] = (0.5, 0.5, 0.5),
+    std: Tuple[float, float, float] = (0.5, 0.5, 0.5)
+) -> Tuple[List[str], List[int]]:
+    save_dir = Path(save_dir)
+    save_dir.mkdir(parents=True, exist_ok=True)
+    
+    batch_size = lr_images.size(0)
+    num_samples = min(num_samples, batch_size)
+    
+    if random_sample:
+        import random
+        indices = random.sample(range(batch_size), num_samples)
+    else:
+        indices = list(range(start_idx, min(start_idx + num_samples, batch_size)))
+    
+    saved_paths = []
+    
+    for global_idx, local_idx in enumerate(indices):
+        save_path = save_dir / f"{prefix}_{global_idx:04d}_idx{local_idx}.png"
+        
+        save_comparison_images(
+            lr_images[local_idx:local_idx+1],
+            sr_images[local_idx:local_idx+1],
+            hr_images[local_idx:local_idx+1],
+            str(save_path),
+            denormalize_flag,
+            mean,
+            std
+        )
+        
+        saved_paths.append(str(save_path))
+    
+    return saved_paths, indices

@@ -61,13 +61,13 @@ def get_scheduler(
 ) -> _LRScheduler:
     training_config = config.training
     
-    scheduler_type = kwargs.get('scheduler_type', 'step')
+    scheduler_type = kwargs.get('scheduler_type', getattr(training_config, 'scheduler_type', 'step'))
     
     if scheduler_type.lower() == 'step':
         scheduler = torch.optim.lr_scheduler.StepLR(
             optimizer,
-            step_size=training_config.scheduler_step_size,
-            gamma=training_config.scheduler_gamma
+            step_size=getattr(training_config, 'scheduler_step_size', 50),
+            gamma=getattr(training_config, 'scheduler_gamma', 0.5)
         )
     elif scheduler_type.lower() == 'cosine':
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -77,9 +77,12 @@ def get_scheduler(
     elif scheduler_type.lower() == 'reduce_on_plateau':
         scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
             optimizer,
-            mode='min',
-            factor=0.5,
-            patience=10
+            mode=getattr(training_config, 'scheduler_mode', 'min'),
+            factor=getattr(training_config, 'scheduler_factor', 0.5),
+            patience=getattr(training_config, 'scheduler_patience', 10),
+            threshold=getattr(training_config, 'scheduler_threshold', 1e-4),
+            threshold_mode=getattr(training_config, 'scheduler_threshold_mode', 'rel'),
+            cooldown=getattr(training_config, 'scheduler_cooldown', 0)
         )
     else:
         raise ValueError(f"Unsupported scheduler type: {scheduler_type}")
