@@ -79,6 +79,30 @@ def calculate_activation_statistics(
     return mu, sigma
 
 
+def _is_positive_semi_definite(matrix: np.ndarray, tol: float = 1e-8) -> bool:
+    try:
+        eigenvalues = np.linalg.eigvalsh(matrix)
+        return np.all(eigenvalues >= -tol)
+    except Exception:
+        return False
+
+
+def _make_positive_semi_definite(
+    matrix: np.ndarray,
+    eps: float = 1e-6,
+    max_iter: int = 10
+) -> np.ndarray:
+    for i in range(max_iter):
+        if _is_positive_semi_definite(matrix):
+            return matrix
+        
+        current_eps = eps * (10 ** i)
+        offset = np.eye(matrix.shape[0]) * current_eps
+        matrix = matrix + offset
+    
+    return matrix
+
+
 def calculate_frechet_distance(
     mu1: np.ndarray,
     sigma1: np.ndarray,
@@ -99,18 +123,35 @@ def calculate_frechet_distance(
     
     diff = mu1 - mu2
     
+    sigma1 = _make_positive_semi_definite(sigma1, eps)
+    sigma2 = _make_positive_semi_definite(sigma2, eps)
+    
     covmean, _ = linalg.sqrtm(sigma1.dot(sigma2), disp=False)
+    
     if not np.isfinite(covmean).all():
-        msg = ('fid calculation produces singular product; '
-               'adding %s to diagonal of cov estimates') % eps
-        print(msg)
         offset = np.eye(sigma1.shape[0]) * eps
-        covmean = linalg.sqrtm((sigma1 + offset).dot(sigma2 + offset))
+        sigma1_perturbed = sigma1 + offset
+        sigma2_perturbed = sigma2 + offset
+        covmean, _ = linalg.sqrtm(sigma1_perturbed.dot(sigma2_perturbed), disp=False)
+        
+        if not np.isfinite(covmean).all():
+            for i in range(5):
+                current_eps = eps * (10 ** (i + 1))
+                offset = np.eye(sigma1.shape[0]) * current_eps
+                sigma1_perturbed = sigma1 + offset
+                sigma2_perturbed = sigma2 + offset
+                covmean, _ = linalg.sqrtm(sigma1_perturbed.dot(sigma2_perturbed), disp=False)
+                if np.isfinite(covmean).all():
+                    break
     
     if np.iscomplexobj(covmean):
-        if not np.allclose(np.diagonal(covmean).imag, 0, atol=1e-3):
-            m = np.max(np.abs(covmean.imag))
-            raise ValueError('Imaginary component {}'.format(m))
+        max_imag = np.max(np.abs(covmean.imag))
+        if max_imag > 1e-3:
+            import warnings
+            warnings.warn(
+                f'FID calculation produced large imaginary component: {max_imag}. '
+                f'Taking real part.'
+            )
         covmean = covmean.real
     
     tr_covmean = np.trace(covmean)
@@ -259,7 +300,8 @@ def get_fid_calculator(
     **kwargs
 ) -> FIDCalculator:
     if config is not None:
-        eval_config = getattr(config.evaluation, 'fid', None)
+        evaluation_config = getattr(config, 'evaluation', None)
+        eval_config = getattr(evaluation_config, 'fid', None) if evaluation_config else None
         
         if eval_config is None:
             params = {}

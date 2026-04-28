@@ -83,7 +83,7 @@ class MultiscaleDiscriminator(nn.Module):
         
         return pyramid
     
-    def forward(self, x: torch.Tensor) -> Tuple[List[torch.Tensor], Dict[str, List[torch.Tensor]]:
+    def forward(self, x: torch.Tensor) -> Tuple[List[torch.Tensor], Dict[str, List[torch.Tensor]]]:
         image_pyramid = self._create_image_pyramid(x)
         
         outputs = []
@@ -145,21 +145,21 @@ class SingleScaleDiscriminator(nn.Module):
             nn.Conv2d(current_channels, 1, kernel_size=3, stride=1, padding=1),
         )
         
-        final_size = image_size // (2 ** num_blocks)
+        self.adaptive_pool = nn.AdaptiveAvgPool2d((1, 1))
         
         self.global_classifier = nn.Sequential(
-            nn.Linear(current_channels * final_size * final_size, 1024),
+            nn.Linear(current_channels, 1024),
             nn.LeakyReLU(negative_slope=0.2, inplace=True),
             nn.Linear(1024, 1)
         )
         
         self.final_channels = current_channels
-        self.final_size = final_size
     
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         features = self.features(x)
         
-        global_features = features.view(features.size(0), -1)
+        global_features = self.adaptive_pool(features)
+        global_features = global_features.view(global_features.size(0), -1)
         global_output = self.global_classifier(global_features)
         
         local_output = self.local_classifier(features)
@@ -206,19 +206,23 @@ def get_multiscale_discriminator(
     **kwargs
 ) -> MultiscaleDiscriminator:
     if config is not None:
-        model_config = config.model.discriminator
+        model_config = getattr(config, 'model', None)
+        discriminator_config = getattr(model_config, 'discriminator', None)
         
-        use_multiscale = getattr(model_config, 'use_multiscale', True)
+        if discriminator_config is None:
+            discriminator_config = type('DiscriminatorConfig', (), {})()
+        
+        use_multiscale = getattr(discriminator_config, 'use_multiscale', True)
         
         if not use_multiscale:
             from .discriminator import Discriminator, get_discriminator
             return get_discriminator(config, **kwargs)
         
         params = {
-            'num_channels': model_config.num_channels,
-            'num_blocks': model_config.num_blocks,
-            'num_scales': getattr(model_config, 'num_scales', 3),
-            'scale_factors': getattr(model_config, 'scale_factors', None)
+            'num_channels': getattr(discriminator_config, 'num_channels', 64),
+            'num_blocks': getattr(discriminator_config, 'num_blocks', 4),
+            'num_scales': getattr(discriminator_config, 'num_scales', 3),
+            'scale_factors': getattr(discriminator_config, 'scale_factors', None)
         }
         params.update(kwargs)
     else:
