@@ -19,6 +19,14 @@ model:
   discriminator:
     num_channels: 64
     num_blocks: 4
+    use_multiscale: true
+    num_scales: 3
+    scale_factors: [1, 0.5, 0.25]
+  feature_encoder:
+    use_encoder: true
+    encoder_type: vgg19
+    encoder_layer: relu4_4
+    freeze_encoder: true
 
 training:
   batch_size: 16
@@ -45,20 +53,34 @@ loss:
   pixel_weight: 1.0
   content_weight: 1.0
   adversarial_weight: 1e-3
+  cycle_weight: 1.0
+  feature_consistency_weight: 0.1
+  multiscale_disc_weight: 1.0
   pixel_loss: l1
   content_loss: vgg19
   content_layer: relu4_4
   adversarial_loss: bce
+  cycle_loss: l1
+  feature_consistency_loss: l1
 
 evaluation:
   metrics:
     - psnr
     - ssim
+    - fid
   save_results: true
   result_dir: ./results
   val_save_samples: 8
   val_save_random: true
   val_save_per_batch: 2
+  fid:
+    use_fid: true
+    num_samples: 1000
+    batch_size: 16
+    inception_layer: 2048
+  inference:
+    warmup_iterations: 10
+    test_iterations: 100
 
 checkpoint:
   resume: false

@@ -2,7 +2,7 @@ import os
 import sys
 import argparse
 from pathlib import Path
-from typing import Optional, Dict
+from typing import Optional, Dict, List, Tuple
 
 import torch
 import torch.nn as nn
@@ -14,9 +14,26 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from config import get_config, Config
 from data import get_data_loaders
-from models import get_generator, get_discriminator, weights_init, get_optimizer, get_scheduler, save_checkpoint, load_checkpoint
+from models import (
+    get_generator, 
+    get_discriminator, 
+    get_multiscale_discriminator,
+    weights_init, 
+    get_optimizer, 
+    get_scheduler, 
+    save_checkpoint, 
+    load_checkpoint
+)
 from losses import get_combined_loss
-from utils import get_logger, MetricTracker, calculate_metrics, save_batch_comparisons, save_random_samples
+from utils import (
+    get_logger, 
+    MetricTracker, 
+    calculate_metrics, 
+    save_batch_comparisons, 
+    save_random_samples,
+    get_fid_calculator,
+    FIDCalculator
+)
 
 
 class SRGANTrainer:
@@ -32,16 +49,24 @@ class SRGANTrainer:
         self.logger.info(f"Using device: {self.device}")
         self.logger.info(f"Configuration: {config.to_dict()}")
         
+        model_config = config.model
+        disc_config = getattr(model_config, 'discriminator', None)
+        self.use_multiscale = getattr(disc_config, 'use_multiscale', True) if disc_config else True
+        
+        self.logger.info(f"Using multiscale discriminator: {self.use_multiscale}")
+        
         self._build_model()
         self._build_data_loaders()
         self._build_loss()
         self._build_optimizer()
         self._build_scheduler()
+        self._build_fid_calculator()
         
         self.scaler = GradScaler() if torch.cuda.is_available() else None
         
         self.start_epoch = 0
         self.best_psnr = 0.0
+        self.best_fid = float('inf')
         
         if config.checkpoint.resume and config.checkpoint.resume_path:
             self._load_checkpoint()
@@ -49,12 +74,17 @@ class SRGANTrainer:
         self.g_loss_tracker = MetricTracker()
         self.d_loss_tracker = MetricTracker()
         self.metric_tracker = MetricTracker()
+        self.fid_tracker = MetricTracker()
     
     def _build_model(self):
         self.logger.info("Building model...")
         
         self.generator = get_generator(self.config)
-        self.discriminator = get_discriminator(self.config)
+        
+        if self.use_multiscale:
+            self.discriminator = get_multiscale_discriminator(self.config)
+        else:
+            self.discriminator = get_discriminator(self.config)
         
         self.generator.apply(weights_init)
         self.discriminator.apply(weights_init)
@@ -92,6 +122,22 @@ class SRGANTrainer:
         
         self.g_scheduler = get_scheduler(self.g_optimizer, self.config)
         self.d_scheduler = get_scheduler(self.d_optimizer, self.config)
+    
+    def _build_fid_calculator(self):
+        eval_config = getattr(self.config, 'evaluation', None)
+        fid_config = getattr(eval_config, 'fid', None) if eval_config else None
+        use_fid = getattr(fid_config, 'use_fid', True) if fid_config else True
+        
+        if use_fid and self.val_loader is not None:
+            self.logger.info("Building FID calculator...")
+            self.fid_calculator = get_fid_calculator(self.config, device=str(self.device))
+            
+            self.logger.info("Precomputing real statistics for FID...")
+            self.fid_calculator.compute_real_statistics(self.val_loader)
+            self.logger.info("FID real statistics computed.")
+        else:
+            self.fid_calculator = None
+            self.logger.info("FID calculation disabled.")
     
     def _load_checkpoint(self):
         self.logger.info(f"Loading checkpoint from: {self.config.checkpoint.resume_path}")
@@ -153,10 +199,16 @@ class SRGANTrainer:
                 with autocast():
                     sr_imgs = self.generator(lr_imgs)
                     
-                    real_pred = self.discriminator(hr_imgs)
-                    fake_pred = self.discriminator(sr_imgs.detach())
+                    if self.use_multiscale:
+                        real_pred, _ = self.discriminator(hr_imgs)
+                        fake_pred, _ = self.discriminator(sr_imgs.detach())
+                    else:
+                        real_pred = self.discriminator(hr_imgs)
+                        fake_pred = self.discriminator(sr_imgs.detach())
                     
-                    d_loss, d_loss_dict = self.combined_loss.forward_discriminator(real_pred, fake_pred)
+                    d_loss, d_loss_dict = self.combined_loss.forward_discriminator(
+                        real_pred, fake_pred
+                    )
                 
                 self.d_optimizer.zero_grad()
                 self.scaler.scale(d_loss).backward()
@@ -164,9 +216,13 @@ class SRGANTrainer:
                 self.scaler.update()
                 
                 with autocast():
-                    fake_pred_g = self.discriminator(sr_imgs)
+                    if self.use_multiscale:
+                        fake_pred_g, _ = self.discriminator(sr_imgs)
+                    else:
+                        fake_pred_g = self.discriminator(sr_imgs)
+                    
                     g_loss, g_loss_dict = self.combined_loss.forward_generator(
-                        sr_imgs, hr_imgs, fake_pred_g
+                        sr_imgs, hr_imgs, fake_pred_g, lr_imgs
                     )
                 
                 self.g_optimizer.zero_grad()
@@ -184,18 +240,28 @@ class SRGANTrainer:
             else:
                 sr_imgs = self.generator(lr_imgs)
                 
-                real_pred = self.discriminator(hr_imgs)
-                fake_pred = self.discriminator(sr_imgs.detach())
+                if self.use_multiscale:
+                    real_pred, _ = self.discriminator(hr_imgs)
+                    fake_pred, _ = self.discriminator(sr_imgs.detach())
+                else:
+                    real_pred = self.discriminator(hr_imgs)
+                    fake_pred = self.discriminator(sr_imgs.detach())
                 
-                d_loss, d_loss_dict = self.combined_loss.forward_discriminator(real_pred, fake_pred)
+                d_loss, d_loss_dict = self.combined_loss.forward_discriminator(
+                    real_pred, fake_pred
+                )
                 
                 self.d_optimizer.zero_grad()
                 d_loss.backward()
                 self.d_optimizer.step()
                 
-                fake_pred_g = self.discriminator(sr_imgs)
+                if self.use_multiscale:
+                    fake_pred_g, _ = self.discriminator(sr_imgs)
+                else:
+                    fake_pred_g = self.discriminator(sr_imgs)
+                
                 g_loss, g_loss_dict = self.combined_loss.forward_generator(
-                    sr_imgs, hr_imgs, fake_pred_g
+                    sr_imgs, hr_imgs, fake_pred_g, lr_imgs
                 )
                 
                 self.g_optimizer.zero_grad()
@@ -274,6 +340,16 @@ class SRGANTrainer:
         self.logger.info(f"Validation Epoch {epoch+1} - Metrics: {self.metric_tracker}")
         self.logger.info(f"Validation Epoch {epoch+1} - Saved {total_saved} sample images")
         
+        if self.fid_calculator is not None:
+            self.logger.info(f"Validation Epoch {epoch+1} - Computing FID...")
+            fid_metrics = self.fid_calculator.evaluate(
+                self.generator, 
+                self.val_loader
+            )
+            avg_metrics.update(fid_metrics)
+            self.fid_tracker.update(fid_metrics, 1)
+            self.logger.info(f"Validation Epoch {epoch+1} - FID: {fid_metrics['fid']:.4f}")
+        
         return avg_metrics
     
     def _step_schedulers(self, metrics: Optional[Dict] = None):
@@ -284,16 +360,23 @@ class SRGANTrainer:
             if metrics is not None:
                 scheduler_mode = getattr(training_config, 'scheduler_mode', 'min')
                 
-                if scheduler_mode == 'min':
-                    metric_value = min(metrics['psnr'], 100.0) / 100.0
+                if 'fid' in metrics and scheduler_mode == 'min':
+                    metric_value = metrics['fid']
+                elif 'psnr' in metrics:
+                    if scheduler_mode == 'min':
+                        metric_value = 100.0 - metrics['psnr']
+                    else:
+                        metric_value = metrics['psnr']
                 else:
-                    metric_value = metrics['psnr']
+                    metric_value = 0.0
                 
                 self.g_scheduler.step(metric_value)
                 self.d_scheduler.step(metric_value)
                 
                 self.logger.info(
-                    f"Learning rate schedulers updated (ReduceLROnPlateau) with PSNR: {metrics['psnr']:.4f}"
+                    f"Learning rate schedulers updated (ReduceLROnPlateau) "
+                    f"with PSNR: {metrics.get('psnr', 'N/A'):.4f}, "
+                    f"FID: {metrics.get('fid', 'N/A')}"
                 )
             else:
                 self.logger.warning(
@@ -326,6 +409,11 @@ class SRGANTrainer:
                     if current_psnr > self.best_psnr:
                         self.best_psnr = current_psnr
                         self._save_checkpoint(epoch + 1, is_best=True)
+                    
+                    if 'fid' in metrics:
+                        current_fid = metrics['fid']
+                        if current_fid < self.best_fid:
+                            self.best_fid = current_fid
             
             self._step_schedulers(metrics)
             
@@ -333,6 +421,8 @@ class SRGANTrainer:
                 self._save_checkpoint(epoch + 1, is_best=False)
         
         self.logger.info(f"Training completed. Best PSNR: {self.best_psnr:.4f}")
+        if self.best_fid != float('inf'):
+            self.logger.info(f"Training completed. Best FID: {self.best_fid:.4f}")
 
 
 def main():
@@ -342,6 +432,8 @@ def main():
     parser.add_argument('--epochs', type=int, default=None, help='Number of epochs')
     parser.add_argument('--batch_size', type=int, default=None, help='Batch size')
     parser.add_argument('--lr', type=float, default=None, help='Learning rate')
+    parser.add_argument('--no_multiscale', action='store_true', help='Disable multiscale discriminator')
+    parser.add_argument('--no_fid', action='store_true', help='Disable FID calculation')
     
     args = parser.parse_args()
     
@@ -360,6 +452,18 @@ def main():
         if 'training' not in updates:
             updates['training'] = {}
         updates['training']['learning_rate'] = args.lr
+    if args.no_multiscale:
+        if 'model' not in updates:
+            updates['model'] = {}
+        if 'discriminator' not in updates['model']:
+            updates['model']['discriminator'] = {}
+        updates['model']['discriminator']['use_multiscale'] = False
+    if args.no_fid:
+        if 'evaluation' not in updates:
+            updates['evaluation'] = {}
+        if 'fid' not in updates['evaluation']:
+            updates['evaluation']['fid'] = {}
+        updates['evaluation']['fid']['use_fid'] = False
     
     if updates:
         from config import update_config
