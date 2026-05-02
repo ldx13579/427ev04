@@ -292,6 +292,48 @@ class FIDCalculator:
         fid = self.calculate_fid(fake_mu, fake_sigma)
         
         return {'fid': fid}
+    
+    def evaluate_with_generator(
+        self,
+        sr_func,
+        dataloader,
+        max_samples: Optional[int] = None
+    ) -> Dict[str, float]:
+        if max_samples is None:
+            max_samples = self.num_samples
+        
+        all_features = []
+        total_samples = 0
+        
+        pbar = tqdm(dataloader, desc="Computing FID fake statistics")
+        
+        with torch.no_grad():
+            for batch_idx, (lr_images, _) in enumerate(pbar):
+                lr_images = lr_images.to(self.device)
+                
+                fake_images = sr_func(lr_images)
+                
+                features = self.feature_extractor(fake_images)
+                all_features.append(features.cpu().numpy())
+                
+                total_samples += fake_images.size(0)
+                pbar.set_postfix({'samples': total_samples})
+                
+                if total_samples >= max_samples:
+                    break
+        
+        all_features = np.concatenate(all_features, axis=0)
+        all_features = all_features[:max_samples]
+        
+        fake_mu = np.mean(all_features, axis=0)
+        fake_sigma = np.cov(all_features, rowvar=False)
+        
+        if self.real_mu is None or self.real_sigma is None:
+            return {'fid': -1.0}
+        
+        fid = self.calculate_fid(fake_mu, fake_sigma)
+        
+        return {'fid': fid}
 
 
 def get_fid_calculator(

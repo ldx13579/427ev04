@@ -12,6 +12,7 @@ data:
   test_split: 0.1
 
 model:
+  use_generator: true
   generator:
     num_res_blocks: 16
     num_channels: 64
@@ -27,6 +28,27 @@ model:
     encoder_type: vgg19
     encoder_layer: relu4_4
     freeze_encoder: true
+
+cascade:
+  use_diffusion: true
+  use_degradation_net: false
+  diffusion_steps: 50
+
+diffusion:
+  timesteps: 1000
+  schedule: cosine
+  init_dim: 64
+  dim_mults: [1, 2, 4, 8]
+  groups: 8
+  with_attn: [false, false, true, true]
+
+degradation:
+  in_channels: 3
+  out_channels: 3
+  kernel_size: 21
+  base_channels: 64
+  num_res_blocks: 6
+  num_blocks: 8
 
 training:
   batch_size: 16
@@ -56,6 +78,7 @@ loss:
   cycle_weight: 1.0
   feature_consistency_weight: 0.1
   multiscale_disc_weight: 1.0
+  diffusion_loss_weight: 1.0
   pixel_loss: l1
   content_loss: vgg19
   content_layer: relu4_4
@@ -81,6 +104,9 @@ evaluation:
   inference:
     warmup_iterations: 10
     test_iterations: 100
+  unknown_noise:
+    test_noise_levels: [0.01, 0.05, 0.1, 0.2]
+    test_scale_factors: [2, 3, 4, 6, 8]
 
 checkpoint:
   resume: false
