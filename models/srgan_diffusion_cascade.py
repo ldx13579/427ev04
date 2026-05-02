@@ -49,21 +49,54 @@ class SRGANDiffusionCascade(nn.Module):
         self.use_degradation_net = use_degradation_net
         self.diffusion_steps = diffusion_steps
     
+    def _align_upsample_size(
+        self,
+        lr_size: Tuple[int, int],
+        scale_factor: float
+    ) -> Tuple[int, int]:
+        h = round(lr_size[0] * scale_factor)
+        w = round(lr_size[1] * scale_factor)
+        return (h, w)
+    
+    def _initialize_from_generator(
+        self,
+        sr_base: torch.Tensor,
+        start_timestep: int
+    ) -> torch.Tensor:
+        if self.diffusion_sampler is None:
+            return sr_base
+        
+        b = sr_base.shape[0]
+        t = torch.full((b,), start_timestep, device=self.device, dtype=torch.long)
+        
+        noise = torch.randn_like(sr_base)
+        
+        x_noisy = self.diffusion_sampler.q_sample(sr_base, t, noise)
+        
+        return x_noisy
+    
     def forward(
         self,
         lr_image: torch.Tensor,
         scale_factor: float = 4.0,
         return_intermediate: bool = False,
-        use_discriminator: bool = False
+        use_discriminator: bool = False,
+        diffusion_start_step: Optional[int] = None
     ) -> CascadeOutput:
         b, c, h_lr, w_lr = lr_image.shape
-        h_hr = int(h_lr * scale_factor)
-        w_hr = int(w_lr * scale_factor)
+        h_hr, w_hr = self._align_upsample_size((h_lr, w_lr), scale_factor)
         
         intermediate_features = {} if return_intermediate else None
         
         if self.generator is not None:
             sr_base = self.generator(lr_image)
+            if sr_base.shape[2] != h_hr or sr_base.shape[3] != w_hr:
+                sr_base = F.interpolate(
+                    sr_base,
+                    size=(h_hr, w_hr),
+                    mode='bicubic',
+                    align_corners=False
+                )
             if return_intermediate:
                 intermediate_features['sr_base'] = sr_base
         else:
@@ -77,12 +110,18 @@ class SRGANDiffusionCascade(nn.Module):
         if self.use_diffusion and self.diffusion_unet is not None and self.diffusion_sampler is not None:
             diffusion_steps = min(self.diffusion_steps, self.diffusion_sampler.timesteps)
             
+            if diffusion_start_step is None:
+                diffusion_start_step = min(
+                    self.diffusion_sampler.timesteps // 4,
+                    diffusion_steps * 2
+                )
+            
             if diffusion_steps < self.diffusion_sampler.timesteps:
-                skip_step = self.diffusion_sampler.timesteps // diffusion_steps
-                timesteps = list(range(0, self.diffusion_sampler.timesteps, skip_step))
+                total_skip = diffusion_start_step // diffusion_steps
+                timesteps = list(range(0, diffusion_start_step, total_skip))
                 timesteps = timesteps[::-1]
             else:
-                timesteps = list(range(self.diffusion_sampler.timesteps))[::-1]
+                timesteps = list(range(diffusion_start_step))[::-1]
             
             lr_upsampled = F.interpolate(
                 lr_image,
@@ -91,25 +130,29 @@ class SRGANDiffusionCascade(nn.Module):
                 align_corners=False
             )
             
-            x = torch.randn(b, 3, h_hr, w_hr, device=self.device)
+            if diffusion_start_step > 0:
+                x = self._initialize_from_generator(sr_base, diffusion_start_step)
+            else:
+                x = sr_base
             
             diffusion_outputs = []
+            if return_intermediate:
+                diffusion_outputs.append(x.clone())
             
-            with torch.no_grad():
-                for t_idx, t in enumerate(timesteps):
-                    t_tensor = torch.full((b,), t, device=self.device, dtype=torch.long)
-                    
-                    model_input = torch.cat([x, lr_upsampled], dim=1)
-                    model_output = self.diffusion_unet(model_input, t_tensor)
-                    
-                    x = self._denoise_step(x, t_tensor, model_output)
-                    
-                    if t_idx == 0 or t_idx == len(timesteps) - 1:
-                        diffusion_outputs.append(x.clone())
+            for t_idx, t in enumerate(timesteps):
+                t_tensor = torch.full((b,), t, device=self.device, dtype=torch.long)
+                
+                model_input = torch.cat([x, lr_upsampled], dim=1)
+                model_output = self.diffusion_unet(model_input, t_tensor)
+                
+                x = self._denoise_step(x, t_tensor, model_output)
+                
+                if return_intermediate and (t_idx == 0 or t_idx == len(timesteps) - 1):
+                    diffusion_outputs.append(x.clone())
             
             sr_image = x
             
-            if return_intermediate:
+            if return_intermediate and diffusion_outputs:
                 intermediate_features['diffusion_initial'] = diffusion_outputs[0]
                 intermediate_features['diffusion_final'] = diffusion_outputs[-1]
         else:

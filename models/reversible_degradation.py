@@ -5,17 +5,21 @@ from typing import Optional, Tuple, List
 import math
 
 
-class ContinuousKernelPredictor(nn.Module):
+class SeparableKernelPredictor(nn.Module):
     def __init__(
         self,
         in_channels: int = 3,
         kernel_size: int = 21,
         base_channels: int = 64,
-        num_res_blocks: int = 6
+        num_res_blocks: int = 6,
+        use_low_rank: bool = False,
+        low_rank: int = 3
     ):
         super().__init__()
         
         self.kernel_size = kernel_size
+        self.use_low_rank = use_low_rank
+        self.low_rank = low_rank
         
         self.conv_first = nn.Sequential(
             nn.Conv2d(in_channels + 2, base_channels, 3, 1, 1),
@@ -30,11 +34,28 @@ class ContinuousKernelPredictor(nn.Module):
             ) for _ in range(num_res_blocks)
         ])
         
-        self.kernel_predictor = nn.Sequential(
-            nn.Conv2d(base_channels, base_channels, 3, 1, 1),
-            nn.LeakyReLU(0.2, inplace=True),
-            nn.Conv2d(base_channels, kernel_size * kernel_size, 1)
-        )
+        if use_low_rank:
+            self.kernel_u_predictor = nn.Sequential(
+                nn.Conv2d(base_channels, base_channels, 3, 1, 1),
+                nn.LeakyReLU(0.2, inplace=True),
+                nn.Conv2d(base_channels, kernel_size * low_rank, 1)
+            )
+            self.kernel_v_predictor = nn.Sequential(
+                nn.Conv2d(base_channels, base_channels, 3, 1, 1),
+                nn.LeakyReLU(0.2, inplace=True),
+                nn.Conv2d(base_channels, low_rank * kernel_size, 1)
+            )
+        else:
+            self.kernel_h_predictor = nn.Sequential(
+                nn.Conv2d(base_channels, base_channels, 3, 1, 1),
+                nn.LeakyReLU(0.2, inplace=True),
+                nn.Conv2d(base_channels, kernel_size, 1)
+            )
+            self.kernel_v_predictor = nn.Sequential(
+                nn.Conv2d(base_channels, base_channels, 3, 1, 1),
+                nn.LeakyReLU(0.2, inplace=True),
+                nn.Conv2d(base_channels, kernel_size, 1)
+            )
         
         self.noise_predictor = nn.Sequential(
             nn.AdaptiveAvgPool2d(1),
@@ -63,13 +84,107 @@ class ContinuousKernelPredictor(nn.Module):
         for res_block in self.res_blocks:
             res_feat = res_feat + res_block(res_feat)
         
-        kernel = self.kernel_predictor(res_feat)
-        kernel = F.softmax(kernel, dim=1)
-        kernel = kernel.view(b, 1, self.kernel_size, self.kernel_size, h, w)
+        if self.use_low_rank:
+            kernel_u = self.kernel_u_predictor(res_feat)
+            kernel_v = self.kernel_v_predictor(res_feat)
+            
+            kernel_u = kernel_u.view(b, self.kernel_size, self.low_rank, h, w)
+            kernel_v = kernel_v.view(b, self.low_rank, self.kernel_size, h, w)
+            
+            kernel_u = F.softmax(kernel_u, dim=1)
+            kernel_v = F.softmax(kernel_v, dim=2)
+            
+            kernel = torch.einsum('bkrhw,brshw->bkshw', kernel_u, kernel_v)
+            kernel = kernel.view(b, 1, self.kernel_size, self.kernel_size, h, w)
+        else:
+            kernel_h = self.kernel_h_predictor(res_feat)
+            kernel_v = self.kernel_v_predictor(res_feat)
+            
+            kernel_h = kernel_h.view(b, 1, self.kernel_size, 1, h, w)
+            kernel_v = kernel_v.view(b, 1, 1, self.kernel_size, h, w)
+            
+            kernel_h = F.softmax(kernel_h, dim=2)
+            kernel_v = F.softmax(kernel_v, dim=3)
+            
+            kernel = kernel_h * kernel_v
         
         noise_level = self.noise_predictor(res_feat)
         
         return kernel, noise_level
+
+
+class ContinuousKernelPredictor(SeparableKernelPredictor):
+    def __init__(
+        self,
+        in_channels: int = 3,
+        kernel_size: int = 21,
+        base_channels: int = 64,
+        num_res_blocks: int = 6,
+        use_separable: bool = True,
+        use_low_rank: bool = False,
+        low_rank: int = 3
+    ):
+        if use_low_rank:
+            super().__init__(
+                in_channels=in_channels,
+                kernel_size=kernel_size,
+                base_channels=base_channels,
+                num_res_blocks=num_res_blocks,
+                use_low_rank=True,
+                low_rank=low_rank
+            )
+        elif use_separable:
+            super().__init__(
+                in_channels=in_channels,
+                kernel_size=kernel_size,
+                base_channels=base_channels,
+                num_res_blocks=num_res_blocks,
+                use_low_rank=False
+            )
+        else:
+            super().__init__(
+                in_channels=in_channels,
+                kernel_size=kernel_size,
+                base_channels=base_channels,
+                num_res_blocks=num_res_blocks,
+                use_low_rank=False
+            )
+            self.use_separable = False
+            
+            self.kernel_predictor = nn.Sequential(
+                nn.Conv2d(base_channels, base_channels, 3, 1, 1),
+                nn.LeakyReLU(0.2, inplace=True),
+                nn.Conv2d(base_channels, kernel_size * kernel_size, 1)
+            )
+    
+    def forward(
+        self,
+        x: torch.Tensor,
+        scale_factor: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if hasattr(self, 'use_separable') and not self.use_separable:
+            b, c, h, w = x.shape
+            
+            scale_map_h = torch.ones(b, 1, h, w, device=x.device) * scale_factor.view(-1, 1, 1, 1)
+            scale_map_w = torch.ones(b, 1, h, w, device=x.device) * scale_factor.view(-1, 1, 1, 1)
+            
+            x_with_scale = torch.cat([x, scale_map_h, scale_map_w], dim=1)
+            
+            feat = self.conv_first(x_with_scale)
+            
+            res_feat = feat
+            for res_block in self.res_blocks:
+                res_feat = res_feat + res_block(res_feat)
+            
+            kernel = self.kernel_predictor(res_feat)
+            kernel = F.softmax(kernel, dim=1)
+            kernel = kernel.view(b, 1, self.kernel_size, self.kernel_size, h, w)
+            
+            noise_level = self.noise_predictor(res_feat)
+            
+            return kernel, noise_level
+        else:
+            return super().forward(x, scale_factor)
 
 
 class ReversibleDegradationNet(nn.Module):
@@ -79,7 +194,10 @@ class ReversibleDegradationNet(nn.Module):
         out_channels: int = 3,
         kernel_size: int = 21,
         base_channels: int = 64,
-        num_res_blocks: int = 6
+        num_res_blocks: int = 6,
+        use_separable_kernel: bool = True,
+        use_low_rank_kernel: bool = False,
+        low_rank: int = 3
     ):
         super().__init__()
         
@@ -90,7 +208,10 @@ class ReversibleDegradationNet(nn.Module):
             in_channels=in_channels,
             kernel_size=kernel_size,
             base_channels=base_channels,
-            num_res_blocks=num_res_blocks
+            num_res_blocks=num_res_blocks,
+            use_separable=use_separable_kernel,
+            use_low_rank=use_low_rank_kernel,
+            low_rank=low_rank
         )
         
         self.inverse_generator = nn.Sequential(
@@ -145,11 +266,50 @@ class ReversibleDegradationNet(nn.Module):
         
         return output
     
+    def _align_size(
+        self,
+        original_size: Tuple[int, int],
+        scale_factor: float,
+        rounding_mode: str = 'round'
+    ) -> Tuple[int, int]:
+        if rounding_mode == 'round':
+            h = round(original_size[0] / scale_factor)
+            w = round(original_size[1] / scale_factor)
+        elif rounding_mode == 'floor':
+            h = int(original_size[0] / scale_factor)
+            w = int(original_size[1] / scale_factor)
+        elif rounding_mode == 'ceil':
+            h = math.ceil(original_size[0] / scale_factor)
+            w = math.ceil(original_size[1] / scale_factor)
+        else:
+            h = round(original_size[0] / scale_factor)
+            w = round(original_size[1] / scale_factor)
+        
+        h = max(1, h)
+        w = max(1, w)
+        
+        return (h, w)
+    
+    def _align_upsample_size(
+        self,
+        lr_size: Tuple[int, int],
+        scale_factor: float,
+        original_hr_size: Optional[Tuple[int, int]] = None
+    ) -> Tuple[int, int]:
+        if original_hr_size is not None:
+            return original_hr_size
+        
+        h = round(lr_size[0] * scale_factor)
+        w = round(lr_size[1] * scale_factor)
+        
+        return (h, w)
+    
     def degrade(
         self,
         x: torch.Tensor,
         scale_factor: float = 4.0,
-        add_noise: bool = True
+        add_noise: bool = True,
+        rounding_mode: str = 'round'
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         b = x.shape[0]
         scale_tensor = torch.tensor([scale_factor] * b, device=x.device)
@@ -158,9 +318,10 @@ class ReversibleDegradationNet(nn.Module):
         
         x_blur = self._apply_kernel_efficient(x, kernel)
         
-        target_size = (
-            int(x.shape[2] / scale_factor),
-            int(x.shape[3] / scale_factor)
+        target_size = self._align_size(
+            (x.shape[2], x.shape[3]),
+            scale_factor,
+            rounding_mode=rounding_mode
         )
         x_lr = F.interpolate(
             x_blur,
@@ -183,9 +344,9 @@ class ReversibleDegradationNet(nn.Module):
         target_size: Optional[Tuple[int, int]] = None
     ) -> torch.Tensor:
         if target_size is None:
-            target_size = (
-                int(x_lr.shape[2] * scale_factor),
-                int(x_lr.shape[3] * scale_factor)
+            target_size = self._align_upsample_size(
+                (x_lr.shape[2], x_lr.shape[3]),
+                scale_factor
             )
         
         x_upsampled = F.interpolate(
@@ -284,7 +445,10 @@ def get_reversible_degradation_net(
                 'out_channels': getattr(degradation_config, 'out_channels', 3),
                 'kernel_size': getattr(degradation_config, 'kernel_size', 21),
                 'base_channels': getattr(degradation_config, 'base_channels', 64),
-                'num_res_blocks': getattr(degradation_config, 'num_res_blocks', 6)
+                'num_res_blocks': getattr(degradation_config, 'num_res_blocks', 6),
+                'use_separable_kernel': getattr(degradation_config, 'use_separable_kernel', True),
+                'use_low_rank_kernel': getattr(degradation_config, 'use_low_rank_kernel', False),
+                'low_rank': getattr(degradation_config, 'low_rank', 3)
             }
             params.update(kwargs)
         else:

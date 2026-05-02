@@ -49,6 +49,9 @@ degradation:
   base_channels: 64
   num_res_blocks: 6
   num_blocks: 8
+  use_separable_kernel: true
+  use_low_rank_kernel: false
+  low_rank: 3
 
 training:
   batch_size: 16

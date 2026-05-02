@@ -38,11 +38,6 @@ class InceptionFeatureExtractor(nn.Module):
         self.eval()
     
     def preprocess(self, images: torch.Tensor) -> torch.Tensor:
-        if images.min() < 0 or images.max() > 1:
-            mean = torch.tensor([0.5, 0.5, 0.5], device=images.device).view(1, 3, 1, 1)
-            std = torch.tensor([0.5, 0.5, 0.5], device=images.device).view(1, 3, 1, 1)
-            images = images * std + mean
-        
         images = F.interpolate(
             images,
             size=(299, 299),
@@ -50,9 +45,38 @@ class InceptionFeatureExtractor(nn.Module):
             align_corners=False
         )
         
-        images = images * 2 - 1
+        images = self._normalize_to_range(images, target_range='[-1,1]')
         
         return images
+    
+    def _normalize_to_range(
+        self,
+        images: torch.Tensor,
+        target_range: str = '[-1,1]'
+    ) -> torch.Tensor:
+        img_min = images.min()
+        img_max = images.max()
+        
+        is_neg_one_to_one = (img_min >= -1.01) and (img_max <= 1.01) and (img_min < -0.5)
+        is_zero_to_one = (img_min >= -0.01) and (img_max <= 1.01)
+        
+        if target_range == '[-1,1]':
+            if is_neg_one_to_one:
+                return images.clamp(-1, 1)
+            elif is_zero_to_one:
+                return images * 2 - 1
+            else:
+                images_normalized = (images - img_min) / (img_max - img_min + 1e-8)
+                return images_normalized * 2 - 1
+        elif target_range == '[0,1]':
+            if is_zero_to_one:
+                return images.clamp(0, 1)
+            elif is_neg_one_to_one:
+                return (images + 1) / 2
+            else:
+                return (images - img_min) / (img_max - img_min + 1e-8)
+        else:
+            return images
     
     def forward(self, images: torch.Tensor) -> torch.Tensor:
         images = self.preprocess(images)
